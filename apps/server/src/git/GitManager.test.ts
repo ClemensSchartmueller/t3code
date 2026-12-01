@@ -814,7 +814,7 @@ const layerGitManagerTest = layerGitFixtureTemplates.pipe(
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
   it.effect(
-    "publishes local Git changes during a held PR lookup without caching its old branch",
+    "publishes Git changes and divergence during a held PR lookup without caching its old branch",
     () =>
       Effect.gen(function* () {
         const repoDir = yield* makeTempDir("t3code-refresh-status-gh-gate-");
@@ -880,6 +880,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         };
         providerScenario.prListGate = gate;
         const fs = yield* FileSystem.FileSystem;
+        yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Unpushed change"]);
         yield* fs.writeFileString(NodePath.join(repoDir, "README.md"), "changed before refresh\n");
         const completed = yield* Deferred.make<void>();
         const refresh = yield* broadcaster
@@ -890,7 +891,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           yield* Stream.runHead(broadcaster.streamStatus({ cwd: repoDir, includeRemote: false })),
         );
         expect(pending._tag).toBe("snapshot");
-        if (pending._tag === "snapshot") expect(pending.local.hasWorkingTreeChanges).toBe(true);
+        if (pending._tag === "snapshot") {
+          expect(pending.local.hasWorkingTreeChanges).toBe(true);
+          expect(pending.remote?.aheadCount).toBe(1);
+          expect(pending.remote?.pr?.number).toBe(613);
+        }
         yield* Deferred.await(published);
         expect(yield* Deferred.isDone(completed)).toBe(false);
 
@@ -1175,6 +1180,33 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         { freshGitState: true },
       );
       expect(count("config --get-all remote.origin.url")).toBe(1);
+    }),
+  );
+
+  it.effect("a divergence listener receives fresh counts even with a warm remote cache", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/divergence"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/divergence"]);
+      const { manager } = yield* makeManager();
+      const input = { cwd: repoDir };
+      expect((yield* manager.remoteStatus(input))?.aheadCount).toBe(0);
+
+      yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Unpushed change"]);
+      expect((yield* manager.remoteStatus(input))?.aheadCount).toBe(0);
+      const published: { branch: string; aheadCount: number }[] = [];
+      const refreshed = yield* manager.remoteStatus(input, {
+        onUpstreamStatus: (branch, { aheadCount }) =>
+          Effect.sync(() => {
+            published.push({ branch, aheadCount });
+          }),
+      });
+
+      expect(published).toEqual([{ branch: "feature/divergence", aheadCount: 1 }]);
+      expect(refreshed?.aheadCount).toBe(1);
     }),
   );
 

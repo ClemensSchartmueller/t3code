@@ -7407,34 +7407,15 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
-    it.effect("resolves checkout refs in one Git process and respects configured workers", () =>
+    it.effect("checks out a tag when only a child remote ref matches its name", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
         const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
-        yield* git(cwd, ["branch", "feature"]);
         yield* git(cwd, ["tag", "release"]);
         yield* git(cwd, ["update-ref", "refs/remotes/release/nested", commit]);
-        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-        let lookups = 0;
-        const checkouts: ReadonlyArray<CommandLine.Word>[] = [];
-        const spawner = ChildProcessSpawner.make((command) => {
-          if (ChildProcess.isStandardCommand(command)) {
-            if (command.args[0] === "show-ref" || command.args[0] === "for-each-ref") lookups += 1;
-            if (command.args.includes("checkout")) checkouts.push(command.args);
-          }
-          return delegate.spawn(command);
-        });
-        const driver = yield* makeGitVcsDriverCore().pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
-        assert.equal((yield* driver.switchRef({ cwd, refName: "feature" })).refName, "feature");
-        assert.equal(lookups, 1);
-        assert.include(checkouts[0], "checkout.workers=4");
-        yield* git(cwd, ["config", "checkout.workers", "1"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
         assert.isNull((yield* driver.switchRef({ cwd, refName: "release" })).refName);
-        assert.equal(lookups, 2);
-        assert.deepEqual(checkouts[1], ["checkout", "release", "--"]);
       }),
     );
 

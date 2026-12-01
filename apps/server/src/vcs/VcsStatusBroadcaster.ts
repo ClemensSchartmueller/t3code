@@ -229,8 +229,8 @@ export class VcsStatusBroadcaster extends Context.Service<
       cwd: string,
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
     /**
-     * For a checkout someone is waiting on. Returns once the new branch is published, so the
-     * caller's reply does not outrun it, and refreshes the detailed status in the background.
+     * Publishes the branch and its local status before replying, then refreshes remote status
+     * in the background.
      */
     readonly refreshAfterCheckout: (cwd: string) => Effect.Effect<void>;
     readonly refreshStatus: (
@@ -618,14 +618,36 @@ export const make = Effect.gen(function* () {
     return local;
   });
 
+  const publishUpstreamDivergence = Effect.fn("VcsStatusBroadcaster.publishUpstreamDivergence")(
+    function* (
+      cwd: string,
+      branch: string,
+      upstream: Omit<VcsStatusRemoteResult, "pr">,
+      previousRemote: CachedRemoteStatus | null | undefined,
+    ) {
+      const cached = yield* getCachedStatus(cwd);
+      if (cached?.local?.value.refName !== branch || branches.get(cwd)?.refName !== branch) return;
+      // A turn refresh may have published newer divergence during this Git read.
+      if (cached.remote !== previousRemote && cached.remote?.branch === branch) return;
+      const previous = cached.remote?.value;
+      if (
+        upstream.behindCount === (previous?.behindCount ?? 0) &&
+        upstream.aheadCount === (previous?.aheadCount ?? 0)
+      )
+        return;
+      const value = { ...upstream, pr: previous?.pr ?? null };
+      const entry = { branch, value, fingerprint: fingerprintStatusPart(value) };
+      yield* updateCachedRemoteStatus(cwd, entry, { publish: true });
+      return entry;
+    },
+  );
+
   const readRemoteStatus = Effect.fn("VcsStatusBroadcaster.readRemoteStatus")(function* (
     cwd: string,
     options?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["remoteStatus"]>[1],
-    {
-      readPollInputs = false,
-      publishUpstream = false,
-    }: { readonly readPollInputs?: boolean; readonly publishUpstream?: boolean } = {},
+    mode?: "poll" | "publishUpstream",
   ) {
+    const readPollInputs = mode === "poll";
     const branch = yield* workflow.currentBranch(cwd);
     // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
     yield* workflow.invalidateRemoteStatus(cwd);
@@ -635,39 +657,27 @@ export const make = Effect.gen(function* () {
       ? yield* workflow.readStatusPoll(cwd, branch, remoteOptions.refreshUpstream !== false)
       : null;
     const details = poll?.details ?? statusDetails;
-    let publishedUpstream: CachedRemoteStatus | null = null;
+    let publishedUpstream: CachedRemoteStatus | undefined;
     const remote = yield* workflow.remoteStatus(
       { cwd },
       {
         ...remoteOptions,
         ...(readPollInputs ? { refreshUpstream: false } : {}),
-        ...(publishUpstream
-          ? {
+        ...(mode === undefined
+          ? {}
+          : {
               onUpstreamStatus: (refName, upstream) =>
                 Effect.gen(function* () {
-                  const cached = yield* getCachedStatus(cwd);
-                  if (
-                    refName !== branch ||
-                    cached?.local?.value.refName !== refName ||
-                    branches.get(cwd)?.refName !== refName
-                  )
-                    return;
-                  // A turn refresh already published newer divergence during this Git read.
-                  if (cached.remote !== previousRemote && cached.remote?.branch === refName) return;
-                  const previous = cached.remote?.value;
-                  const previousBehind = previous?.behindCount ?? 0;
-                  if (
-                    upstream.behindCount === previousBehind &&
-                    (previousBehind === 0 || upstream.aheadCount === previous?.aheadCount)
-                  )
-                    return;
-                  const value = { ...upstream, pr: previous?.pr ?? null };
-                  const intermediate = { branch, value, fingerprint: fingerprintStatusPart(value) };
-                  publishedUpstream = intermediate;
-                  yield* updateCachedRemoteStatus(cwd, intermediate, { publish: true });
+                  if (refName === branch) {
+                    publishedUpstream = yield* publishUpstreamDivergence(
+                      cwd,
+                      refName,
+                      upstream,
+                      previousRemote,
+                    );
+                  }
                 }),
-            }
-          : {}),
+            }),
         ...(details?.branch === branch ? { statusDetails: details } : {}),
       },
     );
@@ -775,10 +785,11 @@ export const make = Effect.gen(function* () {
           remote: remoteRead,
           inputStamp,
           refreshedLocal,
-        } = yield* readRemoteStatus(cwd, options, {
-          readPollInputs: inputsAtLocalRead !== undefined,
-          publishUpstream: true,
-        });
+        } = yield* readRemoteStatus(
+          cwd,
+          options,
+          inputsAtLocalRead === undefined ? "publishUpstream" : "poll",
+        );
         const pulled =
           options?.refreshUpstream === false
             ? null
@@ -811,7 +822,7 @@ export const make = Effect.gen(function* () {
           const { remote: remoteRead } = yield* readRemoteStatus(
             cwd,
             { refreshUpstream },
-            { publishUpstream: true },
+            "publishUpstream",
           );
           // Without a fetch, the cached behind count cannot justify an automatic pull.
           const pulled = refreshUpstream
@@ -869,24 +880,15 @@ export const make = Effect.gen(function* () {
     "VcsStatusBroadcaster.refreshAfterCheckout",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
-    yield* readHeadBranch(cwd).pipe(
-      Effect.flatMap(({ observation, refName, isRepo }) =>
-        Effect.gen(function* () {
-          yield* publishBranch(cwd, { refName, isRepo }, observation);
-          const cached = yield* getCachedStatus(cwd);
-          if (cached?.remote && cached.remote.branch !== branches.get(cwd)?.refName) {
-            yield* updateCachedRemoteStatus(cwd, null, { publish: true });
-          }
-        }),
-      ),
+    const localDone = yield* Deferred.make<void>();
+    // Owned by the broadcaster so a client disconnecting mid-switch still leaves status correct.
+    yield* refreshLocalStatusCore(cwd).pipe(
+      Effect.ensuring(Deferred.succeed(localDone, undefined)),
+      Effect.andThen(refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
       Effect.ignoreCause({ log: true }),
+      Effect.forkIn(broadcasterScope),
     );
-    // The broadcaster owns reconciliation if the client disconnects after the checkout.
-    yield* Effect.gen(function* () {
-      const refs = yield* workflow.readStatusRefreshRefs(cwd);
-      yield* refreshLocalStatusCore(cwd);
-      yield* refreshRemoteAndLocalTotals(cwd, rawCwd, refs);
-    }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(broadcasterScope));
+    yield* Deferred.await(localDone);
   });
 
   const refreshPullRequestStatus: VcsStatusBroadcaster["Service"]["refreshPullRequestStatus"] =

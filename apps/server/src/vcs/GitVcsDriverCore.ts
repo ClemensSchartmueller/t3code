@@ -7615,17 +7615,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     function* (input) {
       const localRef = `refs/heads/${input.refName}`;
       const remoteRef = `refs/remotes/${input.refName}`;
-      const [refs, configuredCheckoutWorkers] = yield* Effect.all(
-        [
-          executeGit(
-            "GitVcsDriver.switchRef.lookup",
-            input.cwd,
-            ["for-each-ref", "--format=%(refname)", "--", localRef, remoteRef],
-            { timeoutMs: 5_000, allowNonZeroExit: true },
-          ),
-          readConfigValue(input.cwd, "checkout.workers"),
-        ],
-        { concurrency: "unbounded" },
+      const refs = yield* executeGit(
+        "GitVcsDriver.switchRef.lookup",
+        input.cwd,
+        ["for-each-ref", "--format=%(refname)", "--", localRef, remoteRef],
+        { timeoutMs: 5_000, allowNonZeroExit: true },
       );
       // for-each-ref also matches children of the requested names.
       const names = refs.exitCode === 0 ? refs.stdout.split(/\r?\n/) : [];
@@ -7746,11 +7740,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
 
       // A stale ref must not turn into a path checkout that discards local edits.
-      const args = [
-        ...(configuredCheckoutWorkers === null ? ["-c", "checkout.workers=4"] : []),
-        ...checkoutArgs,
-        "--",
-      ];
+      const args = [...checkoutArgs, "--"];
       const checkoutResult = yield* executeGitWithStableDiagnostics(
         "GitVcsDriver.switchRef.checkout",
         input.cwd,

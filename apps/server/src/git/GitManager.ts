@@ -119,6 +119,7 @@ export interface GitLocalStatusOptions {
 
 export interface GitRemoteStatusOptions extends GitVcsDriver.GitRemoteStatusOptions {
   readonly refreshMissingPullRequest?: boolean;
+  /** Requires a fresh read so divergence can be delivered before the PR lookup. */
   readonly onUpstreamStatus?: (
     branch: string,
     status: Omit<VcsStatusRemoteResult, "pr">,

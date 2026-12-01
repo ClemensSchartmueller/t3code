@@ -1344,7 +1344,7 @@ describe("VcsStatusBroadcaster", () => {
   );
 
   it.effect(
-    "publishes the branch before the working-tree scan and divergence before the PR lookup",
+    "publishes checkout local status before replying and divergence before the PR lookup",
     () => {
       const state: Parameters<typeof layerTestFor>[0] = {
         currentLocalStatus: baseLocalStatus,
@@ -1375,21 +1375,25 @@ describe("VcsStatusBroadcaster", () => {
         );
         yield* Deferred.await(subscribed);
 
+        const startLocal = yield* Deferred.make<void>();
         const releaseLocal = yield* Deferred.make<void>();
-        state.beforeLocalStatus = Deferred.await(releaseLocal);
+        state.beforeLocalStatus = Deferred.succeed(startLocal, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseLocal)),
+        );
         const releaseRemote = yield* Deferred.make<void>();
         state.beforeRemoteStatus = Deferred.await(releaseRemote);
         state.currentLocalStatus = { ...baseLocalStatus, refName: "main" };
         state.currentRemoteStatus = { ...remoteStatusWithPr, hasUpstream: true, behindCount: 3 };
-        yield* broadcaster.refreshAfterCheckout("/repo");
-
-        assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
-        assert.isFalse(yield* Deferred.isDone(localPublished));
+        const checkout = yield* broadcaster.refreshAfterCheckout("/repo").pipe(Effect.forkScoped);
+        yield* Deferred.await(startLocal);
+        assert.isUndefined(checkout.pollUnsafe());
         yield* Deferred.succeed(releaseLocal, undefined);
+        yield* Fiber.join(checkout);
+        assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
         assert.equal((yield* Deferred.await(localPublished)).refName, "main");
         const upstream = yield* Deferred.await(remotePublished);
-        assert.equal(upstream?.behindCount, 3);
-        assert.isNull(upstream?.pr);
+        assert.equal(upstream.behindCount, 3);
+        assert.isNull(upstream.pr);
 
         yield* Deferred.succeed(releaseRemote, undefined);
         assert.deepStrictEqual(yield* Deferred.await(prPublished), state.currentRemoteStatus);
@@ -1436,10 +1440,18 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(layerTestFor(state)));
   });
 
-  it.effect("a remote poll updates pull guidance while the PR lookup is pending", () => {
+  it.effect.each([
+    { aheadCount: 0, behindCount: 2 },
+    { aheadCount: 2, behindCount: 0 },
+  ])("a remote poll publishes +$aheadCount/-$behindCount before the PR lookup", (counts) => {
     const state: Parameters<typeof layerTestFor>[0] = {
       currentLocalStatus: baseLocalStatus,
-      currentRemoteStatus: { ...baseRemoteStatus, hasUpstream: true, behindCount: 0 },
+      currentRemoteStatus: {
+        ...baseRemoteStatus,
+        hasUpstream: true,
+        aheadCount: 0,
+        behindCount: 0,
+      },
       localStatusCalls: 0,
       remoteStatusCalls: 0,
       localInvalidationCalls: 0,
@@ -1457,14 +1469,14 @@ describe("VcsStatusBroadcaster", () => {
       state.beforeRemoteStatus = Deferred.succeed(lookupStarted, undefined).pipe(
         Effect.andThen(Deferred.await(finishLookup)),
       );
-      state.currentRemoteStatus = { ...remoteStatusWithPr, hasUpstream: true, behindCount: 2 };
+      state.currentRemoteStatus = { ...remoteStatusWithPr, hasUpstream: true, ...counts };
       const tick = yield* TestClock.adjust("30 seconds").pipe(Effect.forkScoped);
       yield* Deferred.await(lookupStarted);
       const earlyStatus = yield* broadcaster.getStatus({ cwd: "/repo" });
       yield* Deferred.succeed(finishLookup, undefined);
       yield* Fiber.join(tick);
 
-      assert.equal(earlyStatus.behindCount, 2);
+      assert.deepInclude(earlyStatus, counts);
       assert.isNull(earlyStatus.pr);
       assert.equal((yield* broadcaster.getStatus({ cwd: "/repo" })).pr?.number, 2978);
     }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);

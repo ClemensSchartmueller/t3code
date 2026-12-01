@@ -230,7 +230,7 @@ export class VcsStatusBroadcaster extends Context.Service<
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
     /**
      * For a checkout someone is waiting on. Returns once the new branch is published, so the
-     * caller's reply does not outrun it, and finishes the slower remote read in the background.
+     * caller's reply does not outrun it, and refreshes the detailed status in the background.
      */
     readonly refreshAfterCheckout: (cwd: string) => Effect.Effect<void>;
     readonly refreshStatus: (
@@ -621,7 +621,10 @@ export const make = Effect.gen(function* () {
   const readRemoteStatus = Effect.fn("VcsStatusBroadcaster.readRemoteStatus")(function* (
     cwd: string,
     options?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["remoteStatus"]>[1],
-    readPollInputs = false,
+    {
+      readPollInputs = false,
+      publishUpstream = false,
+    }: { readonly readPollInputs?: boolean; readonly publishUpstream?: boolean } = {},
   ) {
     const branch = yield* workflow.currentBranch(cwd);
     // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
@@ -632,18 +635,48 @@ export const make = Effect.gen(function* () {
       ? yield* workflow.readStatusPoll(cwd, branch, remoteOptions.refreshUpstream !== false)
       : null;
     const details = poll?.details ?? statusDetails;
+    let publishedUpstream: CachedRemoteStatus | null = null;
     const remote = yield* workflow.remoteStatus(
       { cwd },
       {
         ...remoteOptions,
         ...(readPollInputs ? { refreshUpstream: false } : {}),
+        ...(publishUpstream
+          ? {
+              onUpstreamStatus: (refName, upstream) =>
+                Effect.gen(function* () {
+                  const cached = yield* getCachedStatus(cwd);
+                  if (
+                    refName !== branch ||
+                    cached?.local?.value.refName !== refName ||
+                    branches.get(cwd)?.refName !== refName
+                  )
+                    return;
+                  // A turn refresh already published newer divergence during this Git read.
+                  if (cached.remote !== previousRemote && cached.remote?.branch === refName) return;
+                  const previous = cached.remote?.value;
+                  const previousBehind = previous?.behindCount ?? 0;
+                  if (
+                    upstream.behindCount === previousBehind &&
+                    (previousBehind === 0 || upstream.aheadCount === previous?.aheadCount)
+                  )
+                    return;
+                  const value = { ...upstream, pr: previous?.pr ?? null };
+                  const intermediate = { branch, value, fingerprint: fingerprintStatusPart(value) };
+                  publishedUpstream = intermediate;
+                  yield* updateCachedRemoteStatus(cwd, intermediate, { publish: true });
+                }),
+            }
+          : {}),
         ...(details?.branch === branch ? { statusDetails: details } : {}),
       },
     );
     const latest = yield* getCachedStatus(cwd);
     // An overlapping turn refresh and fetch can both move divergence during the forge lookup.
     const refreshed =
-      remote?.hasUpstream && latest?.remote !== previousRemote && latest?.remote?.branch === branch
+      remote?.hasUpstream &&
+      latest?.remote !== (publishedUpstream ?? previousRemote) &&
+      latest?.remote?.branch === branch
         ? yield* workflow.upstreamDivergence(cwd)
         : null;
     const value =
@@ -742,7 +775,10 @@ export const make = Effect.gen(function* () {
           remote: remoteRead,
           inputStamp,
           refreshedLocal,
-        } = yield* readRemoteStatus(cwd, options, inputsAtLocalRead !== undefined);
+        } = yield* readRemoteStatus(cwd, options, {
+          readPollInputs: inputsAtLocalRead !== undefined,
+          publishUpstream: true,
+        });
         const pulled =
           options?.refreshUpstream === false
             ? null
@@ -772,7 +808,11 @@ export const make = Effect.gen(function* () {
           const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
           // Bump the PR lookup epoch after earlier remote writers have finished.
           yield* workflow.invalidateStatus(cwd);
-          const { remote: remoteRead } = yield* readRemoteStatus(cwd, { refreshUpstream });
+          const { remote: remoteRead } = yield* readRemoteStatus(
+            cwd,
+            { refreshUpstream },
+            { publishUpstream: true },
+          );
           // Without a fetch, the cached behind count cannot justify an automatic pull.
           const pulled = refreshUpstream
             ? yield* maybeAutoPull(cwd, remoteRead, [policyCwd])
@@ -829,15 +869,24 @@ export const make = Effect.gen(function* () {
     "VcsStatusBroadcaster.refreshAfterCheckout",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
-    const localDone = yield* Deferred.make<void>();
-    // Owned by the broadcaster so a client disconnecting mid-switch still leaves status correct.
-    yield* refreshLocalStatusCore(cwd).pipe(
-      Effect.ensuring(Deferred.succeed(localDone, undefined)),
-      Effect.andThen(refreshRemoteAndLocalTotals(cwd, rawCwd, null)),
+    yield* readHeadBranch(cwd).pipe(
+      Effect.flatMap(({ observation, refName, isRepo }) =>
+        Effect.gen(function* () {
+          yield* publishBranch(cwd, { refName, isRepo }, observation);
+          const cached = yield* getCachedStatus(cwd);
+          if (cached?.remote && cached.remote.branch !== branches.get(cwd)?.refName) {
+            yield* updateCachedRemoteStatus(cwd, null, { publish: true });
+          }
+        }),
+      ),
       Effect.ignoreCause({ log: true }),
-      Effect.forkIn(broadcasterScope),
     );
-    yield* Deferred.await(localDone);
+    // The broadcaster owns reconciliation if the client disconnects after the checkout.
+    yield* Effect.gen(function* () {
+      const refs = yield* workflow.readStatusRefreshRefs(cwd);
+      yield* refreshLocalStatusCore(cwd);
+      yield* refreshRemoteAndLocalTotals(cwd, rawCwd, refs);
+    }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(broadcasterScope));
   });
 
   const refreshPullRequestStatus: VcsStatusBroadcaster["Service"]["refreshPullRequestStatus"] =

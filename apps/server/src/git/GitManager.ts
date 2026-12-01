@@ -119,6 +119,10 @@ export interface GitLocalStatusOptions {
 
 export interface GitRemoteStatusOptions extends GitVcsDriver.GitRemoteStatusOptions {
   readonly refreshMissingPullRequest?: boolean;
+  readonly onUpstreamStatus?: (
+    branch: string,
+    status: Omit<VcsStatusRemoteResult, "pr">,
+  ) => Effect.Effect<void>;
   /** Details the caller just read without fetching; used instead of reading them again. */
   readonly statusDetails?: GitVcsDriver.GitRemoteStatusDetails;
 }
@@ -1825,6 +1829,15 @@ export const make = Effect.gen(function* () {
       return null;
     }
 
+    if (details.branch !== null && details.hasUpstream && options?.onUpstreamStatus) {
+      yield* options.onUpstreamStatus(details.branch, {
+        hasUpstream: true,
+        aheadCount: details.aheadCount,
+        behindCount: details.behindCount,
+        aheadOfDefaultCount: details.aheadOfDefaultCount,
+      });
+    }
+
     const { pr, headSha } =
       details.branch !== null && details.hasPrimaryRemote
         ? yield* lookupStatusPr(
@@ -3441,7 +3454,11 @@ export const make = Effect.gen(function* () {
   const remoteStatus: GitManager["Service"]["remoteStatus"] = Effect.fn("remoteStatus")(
     function* (input, options) {
       const cacheKey = yield* normalizeStatusCacheKey(input.cwd);
-      if (options?.refreshUpstream === false || options?.refreshMissingPullRequest) {
+      if (
+        options?.refreshUpstream === false ||
+        options?.refreshMissingPullRequest ||
+        options?.onUpstreamStatus
+      ) {
         return yield* readRemoteStatus(cacheKey, options);
       }
       return yield* Cache.get(remoteStatusResultCache, cacheKey);

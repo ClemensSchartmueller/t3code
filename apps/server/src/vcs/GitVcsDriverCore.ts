@@ -3462,20 +3462,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     options?: GitVcsDriver.GitLocalStatusOptions,
   ) {
     const includeDivergence = options?.includeDivergence !== false;
-    // Hidden untracked files could not be committed; `all` stays as configured.
-    const untrackedFilesHidden = untrackedFilesHiddenByConfig(
-      yield* readConfigValue(cwd, "status.showUntrackedFiles").pipe(
-        Effect.orElseSucceed(() => null),
-      ),
-    );
-    const statusArgs = [
-      "status",
-      "--porcelain=2",
-      "--branch",
-      "-z",
-      ...(untrackedFilesHidden ? ["--untracked-files=normal"] : []),
-      ...(includeDivergence ? [] : ["--no-ahead-behind"]),
-    ];
     const readPaths = (...args: string[]) =>
       executeGitWithStableDiagnostics(
         "GitVcsDriver.statusDetails.indexPath",
@@ -3488,12 +3474,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             isMissingGitCwdError(error) ? Effect.succeed(null) : Effect.fail(error),
         }),
       );
-    const paths = yield* readPaths(
-      "--path-format=absolute",
-      "--git-path",
-      "index",
-      "--git-common-dir",
-      "--show-toplevel",
+    const [paths, untrackedFilesHidden] = yield* Effect.all(
+      [
+        readPaths(
+          "--path-format=absolute",
+          "--git-path",
+          "index",
+          "--git-common-dir",
+          "--show-toplevel",
+        ),
+        // Hidden untracked files could not be committed; `all` stays as configured.
+        readConfigValue(cwd, "status.showUntrackedFiles").pipe(
+          Effect.orElseSucceed(() => null),
+          Effect.map(untrackedFilesHiddenByConfig),
+        ),
+      ],
+      { concurrency: "unbounded" },
     );
     if (paths === null || (paths.exitCode !== 0 && isNonRepositoryGitStderr(paths.stderr))) {
       return NON_REPOSITORY_STATUS_DETAILS;
@@ -3544,6 +3540,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const statusCacheKey = repositoryPaths?.gitCommonDir;
     const refsGeneration =
       statusCacheKey === undefined ? undefined : currentListRefsGeneration(statusCacheKey);
+    const statusArgs = [
+      "status",
+      "--porcelain=2",
+      "--branch",
+      "-z",
+      ...(untrackedFilesHidden ? ["--untracked-files=normal"] : []),
+      ...(includeDivergence ? [] : ["--no-ahead-behind"]),
+    ];
     const readStatus = executeGitWithStableDiagnostics(
       "GitVcsDriver.statusDetails.status",
       cwd,
@@ -7609,27 +7613,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const switchRef: GitVcsDriver.GitVcsDriver["Service"]["switchRef"] = Effect.fn("switchRef")(
     function* (input) {
-      const [localInputExists, remoteExists] = yield* Effect.all(
+      const localRef = `refs/heads/${input.refName}`;
+      const remoteRef = `refs/remotes/${input.refName}`;
+      const [refs, configuredCheckoutWorkers] = yield* Effect.all(
         [
           executeGit(
-            "GitVcsDriver.switchRef.localInputExists",
+            "GitVcsDriver.switchRef.lookup",
             input.cwd,
-            ["show-ref", "--verify", "--quiet", `refs/heads/${input.refName}`],
-            {
-              timeoutMs: 5_000,
-              allowNonZeroExit: true,
-            },
-          ).pipe(Effect.map((result) => result.exitCode === 0)),
-          executeGit(
-            "GitVcsDriver.switchRef.remoteExists",
-            input.cwd,
-            ["show-ref", "--verify", "--quiet", `refs/remotes/${input.refName}`],
-            {
-              timeoutMs: 5_000,
-              allowNonZeroExit: true,
-            },
-          ).pipe(Effect.map((result) => result.exitCode === 0)),
+            ["for-each-ref", "--format=%(refname)", "--", localRef, remoteRef],
+            { timeoutMs: 5_000, allowNonZeroExit: true },
+          ),
+          readConfigValue(input.cwd, "checkout.workers"),
         ],
+        { concurrency: "unbounded" },
+      );
+      // for-each-ref also matches children of the requested names.
+      const names = refs.exitCode === 0 ? refs.stdout.split(/\r?\n/) : [];
+      const refExists = (ref: string) =>
+        !refs.stdoutTruncated
+          ? Effect.succeed(names.includes(ref))
+          : executeGit(
+              "GitVcsDriver.switchRef.lookupExact",
+              input.cwd,
+              ["show-ref", "--verify", "--quiet", ref],
+              { timeoutMs: 5_000, allowNonZeroExit: true },
+            ).pipe(Effect.map((result) => result.exitCode === 0));
+      const [localInputExists, remoteExists] = yield* Effect.all(
+        [refExists(localRef), refExists(remoteRef)],
         { concurrency: "unbounded" },
       );
 
@@ -7736,10 +7746,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
 
       // A stale ref must not turn into a path checkout that discards local edits.
+      const args = [
+        ...(configuredCheckoutWorkers === null ? ["-c", "checkout.workers=4"] : []),
+        ...checkoutArgs,
+        "--",
+      ];
       const checkoutResult = yield* executeGitWithStableDiagnostics(
         "GitVcsDriver.switchRef.checkout",
         input.cwd,
-        [...checkoutArgs, "--"],
+        args,
         {
           // Killing a checkout midway (large or LFS repos) leaves a half-updated working tree.
           timeoutMs: null,
@@ -7754,7 +7769,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...gitCommandContext({
             operation: "GitVcsDriver.switchRef.checkout",
             cwd: input.cwd,
-            args: [...checkoutArgs, "--"],
+            args,
           }),
           ...(reason === null ? {} : { reason }),
           detail: checkoutFailureDetail(checkoutResult.stderr),

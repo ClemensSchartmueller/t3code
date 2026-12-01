@@ -3393,7 +3393,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const spawner = ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
             const handle = yield* delegate.spawn(command);
-            if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "checkout") {
+            if (!ChildProcess.isStandardCommand(command) || !command.args.includes("checkout")) {
               return handle;
             }
             yield* Deferred.succeed(checkoutStarted, undefined);
